@@ -4885,6 +4885,136 @@ def test_sparse_retention_keeps_the_lookahead_replay_boundary(
     assert lookup(resend)[1] == (64 if lookahead == 1 else 48)
 
 
+@pytest.mark.parametrize("lookahead,num_tokens", [(2, 17), (3, 18)])
+@pytest.mark.parametrize(
+    ("spec_types", "for_connector"),
+    [
+        (["sliding_window"], False),
+        (["mamba"], False),
+        (["dflash"], False),
+        (["chunked_local"], False),
+        (["full", "mamba"], True),
+    ],
+    ids=["sw", "mamba", "dflash", "chunked-local", "full+mamba-connector"],
+)
+def test_lookahead_prefix_lookup_does_not_index_past_block_hashes(
+    lookahead: int, num_tokens: int, spec_types: list[str], for_connector: bool
+):
+    """Empty-cache lookups must handle a request with no complete block hash."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 64, spec_types),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=lookahead,
+        retention_interval=0,
+    )
+    request = make_request(
+        "r",
+        list(range(1, num_tokens + 1)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    # For the minimal case (L=2, n=17), (n-L)//block_size is zero while
+    # max_length//block_size is one: the old bound indexed an empty list.
+    assert request.block_hashes == []
+    lookup = (
+        manager.get_computed_blocks_for_connector
+        if for_connector
+        else manager.get_computed_blocks
+    )
+    assert lookup(request)[1] == 0
+    assert manager.get_num_cached_tokens(request) == 0
+
+
+@pytest.mark.parametrize("layout", ["sliding_window", "dflash"])
+def test_lookahead_prefix_lookup_populated_cache_hit(layout: str):
+    """A bounded lookup still finds an available cached block."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 64, [layout]),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=2,
+    )
+    # The writer has 33 tokens with L=2, so exactly one block hash; caching
+    # its first 32 tokens publishes that hash.
+    shared = list(range(1, 19))
+    writer = make_request(
+        "w",
+        shared + list(range(100, 115)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=2,
+    )
+    assert writer.num_tokens == 33
+    assert len(writer.block_hashes) == 1
+    assert manager.allocate_slots(writer, writer.num_tokens) is not None
+    manager.cache_blocks(writer, 32)
+    manager.free(writer)
+
+    reader = make_request(
+        "r",
+        shared + list(range(200, 215)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=2,
+    )
+    assert reader.num_tokens == 33
+    assert len(reader.block_hashes) == 1
+    _, hit, _ = manager.get_computed_blocks(reader)
+    assert hit == 16
+    assert manager.get_num_cached_tokens(reader) == 16
+
+
+def test_lookahead_prefix_lookup_populated_mamba_hit():
+    """The hybrid full-attention + Mamba path retains its 32-token hit."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=2,
+    )
+    shared = [7] * (2 * block_size)
+
+    manager.new_step_starts()
+    producer = make_request(
+        "p", shared + [50] * 16, block_size, sha256, num_hash_lookahead_tokens=2
+    )
+    blocks, num_computed, _ = manager.get_computed_blocks(producer)
+    assert num_computed == 0
+    assert manager.allocate_slots(producer, 2 * block_size, num_computed, blocks)
+    producer.num_computed_tokens = 2 * block_size
+    manager.new_step_starts()
+    assert manager.allocate_slots(producer, 16) is not None
+    producer.num_computed_tokens = 48
+
+    # The reader shares tokens 0..33: n=49 and L=2 gives two hashes, while
+    # the pre-fix lookup tried to access a third hash.
+    reader = make_request(
+        "r",
+        shared + [50, 50] + list(range(200, 215)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=2,
+    )
+    assert reader.num_tokens == 49
+    assert len(reader.block_hashes) == 2
+    assert reader.block_hashes[1] == producer.block_hashes[1]
+    _, per_group = manager.coordinator.find_longest_cache_hit_per_group(
+        reader.block_hashes, 48
+    )
+    assert per_group == (32, 32)
+    _, hit, _ = manager.get_computed_blocks(reader)
+    assert hit == 32
+    assert manager.get_num_cached_tokens(reader) == 32
+
+
 @pytest.mark.parametrize("lookahead", [1, 2])
 def test_kv_events_reconstruct_lookahead_block_hashes(lookahead: int):
     block_size = 2
